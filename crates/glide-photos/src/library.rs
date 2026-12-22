@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -155,6 +155,11 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Photo> {
     }
     sort(&mut photos);
     photos
+}
+
+#[must_use]
+pub fn index_by_path(photos: &[Photo]) -> HashMap<&Path, usize> {
+    photos.iter().enumerate().rev().map(|(index, photo)| (photo.path.as_path(), index)).collect()
 }
 
 pub fn sort(photos: &mut [Photo]) {

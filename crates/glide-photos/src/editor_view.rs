@@ -3,14 +3,14 @@ use glide_sdk::anim::{Speed, Transform, animate};
 use glide_sdk::theme::{R2, SP1, SP2, SP3, SP4, TextStyle};
 use glide_sdk::widget::{self as ui, CropRect, Size};
 use glide_sdk::window::{self, Header};
-use iced::widget::{Column, Row, Space, column, container, image, mouse_area, row, scrollable, stack, text_input};
+use iced::widget::{Column, Space, column, container, image, mouse_area, row, scrollable, stack, text_input};
 use iced::{Alignment, Color, Element, Fill, Padding, Vector};
 
 use crate::app::{App, Editor, EditorEvent, Message, SaveForm, Tool};
 use crate::edit::{Filter, Output, Ratio, Slider};
 use crate::i18n::Key;
 use crate::icons::Icon;
-use crate::view::HEADER;
+use crate::view::{HEADER, wrapped};
 
 pub const PANEL: f32 = 320.0;
 pub const HINT: f32 = 60.0;
@@ -272,11 +272,7 @@ fn filters<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             .into()
         })
         .collect();
-    let mut grid = Column::new().spacing(14);
-    let mut cells = cells.into_iter().peekable();
-    while cells.peek().is_some() {
-        grid = grid.push(Row::with_children(cells.by_ref().take(3)).spacing(10));
-    }
+    let grid = wrapped(cells, 3, 10.0, 14.0);
     column![
         ui::text(app.t(Key::Filters).to_uppercase(), TextStyle::MICRO).color(paint.fg_2()),
         grid,
@@ -331,11 +327,7 @@ fn crop<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
             .into()
         })
         .collect();
-    let mut ratio_rows = Column::new().spacing(6);
-    let mut ratios = ratios.into_iter().peekable();
-    while ratios.peek().is_some() {
-        ratio_rows = ratio_rows.push(Row::with_children(ratios.by_ref().take(3)).spacing(6));
-    }
+    let ratio_rows = wrapped(ratios, 3, 6.0, 6.0);
     let tools = row![
         ui::sized_icon_button(
             &paint,
