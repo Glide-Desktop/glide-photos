@@ -50,6 +50,7 @@ glide_sdk::catalogue! {
     Hide => "Hide", "Сховати";
     Copying => "Copying photos from the card…", "Копіювання фото з картки…";
     Copied => "{n} photos copied", "Скопійовано фото: {n}";
+    CopyFailed => "{n} photos could not be copied. Do not erase the card yet", "Не вдалося скопіювати фото: {n}. Поки що не стирайте картку";
     Indexing => "Reading the library…", "Читання бібліотеки…";
     SelectedPhotos => "{n} selected", "Вибрано {n}";
     SelectedOf => "{n} of {total} selected", "Вибрано {n} з {total}";

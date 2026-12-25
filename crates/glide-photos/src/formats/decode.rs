@@ -44,6 +44,7 @@ pub struct Request<'a> {
 }
 
 const FRAME_SIDE: u32 = 1600;
+const ANIMATION_BYTES: usize = 512 << 20;
 const EXTERNAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn run_converter(program: &str, args: &[&std::ffi::OsStr]) -> bool {
@@ -160,38 +161,54 @@ fn raster(request: &Request<'_>) -> Result<Decoded, Failure> {
     }
 }
 
+/// Shrinks each frame as it is decoded, and all of them further once together they pass `limit` bytes.
+fn shrunk(frames: image::Frames<'_>, mut side: u32, limit: usize) -> Option<Vec<Frame>> {
+    let mut kept: Vec<Frame> = Vec::new();
+    let mut bytes = 0;
+    for frame in frames {
+        let frame = frame.ok()?;
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let delay_ms = numer.checked_div(denom).map_or(100, |delay| delay.max(20));
+        let image = fit(DynamicImage::ImageRgba8(frame.into_buffer()), Some(side)).into_rgba8();
+        bytes += image.len();
+        kept.push(Frame { image, delay_ms });
+        while bytes > limit && side > 64 {
+            side /= 2;
+            bytes = 0;
+            for frame in &mut kept {
+                let image = DynamicImage::ImageRgba8(std::mem::take(&mut frame.image));
+                frame.image = fit(image, Some(side)).into_rgba8();
+                bytes += frame.image.len();
+            }
+        }
+    }
+    Some(kept)
+}
+
 fn animation(request: &Request<'_>) -> Option<Decoded> {
     let reader = BufReader::new(std::fs::File::open(request.path).ok()?);
     let frames = match request.format.name {
-        "GIF" => image::codecs::gif::GifDecoder::new(reader).ok()?.into_frames().collect_frames().ok()?,
+        "GIF" => image::codecs::gif::GifDecoder::new(reader).ok()?.into_frames(),
         "WebP" => {
             let decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
             if !decoder.has_animation() {
                 return None;
             }
-            decoder.into_frames().collect_frames().ok()?
+            decoder.into_frames()
         }
         _ => {
             let decoder = image::codecs::png::PngDecoder::new(reader).ok()?;
             if !decoder.is_apng().ok()? {
                 return None;
             }
-            decoder.apng().ok()?.into_frames().collect_frames().ok()?
+            decoder.apng().ok()?.into_frames()
         }
     };
+    let longest = request.max_side.unwrap_or(FRAME_SIDE).min(FRAME_SIDE);
+    let frames = shrunk(frames, longest, ANIMATION_BYTES)?;
     if frames.len() < 2 {
         return None;
     }
-    let frames: Vec<Frame> = frames
-        .into_iter()
-        .map(|frame| {
-            let (numer, denom) = frame.delay().numer_denom_ms();
-            let delay_ms = numer.checked_div(denom).map_or(100, |delay| delay.max(20));
-            let side = Some(request.max_side.unwrap_or(FRAME_SIDE).min(FRAME_SIDE));
-            let image = fit(DynamicImage::ImageRgba8(frame.into_buffer()), side).into_rgba8();
-            Frame { image, delay_ms }
-        })
-        .collect();
     let first = frames.first()?.image.clone();
     let size = (first.width(), first.height());
     Some(Decoded { image: first, frames, pages: 1, hdr: None, note: None, size })
@@ -245,7 +262,8 @@ pub fn tone_map(image: &Rgba32FImage, exposure: f32) -> RgbaImage {
 fn vector(request: &Request<'_>) -> Result<Decoded, Failure> {
     let bytes = std::fs::read(request.path).map_err(unreadable)?;
     let options = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(&bytes, &options).map_err(unreadable)?;
+    let tree =
+        resvg::usvg::Tree::from_data(&bytes, &options, &resvg::usvg::Resolvers::default()).map_err(unreadable)?;
     let size = tree.size();
     let target = request.max_side.unwrap_or(2048) as f32;
     let scale = (target / size.width().max(size.height())).max(0.01);
@@ -306,4 +324,23 @@ pub fn embedded_preview(bytes: &[u8]) -> Option<DynamicImage> {
             .ok()
             .filter(|image| image.width() >= 160 && image.height() >= 120)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_animation_shrinks_to_fit_its_memory_limit() {
+        let frames = |count: usize| {
+            let frame = || Ok(image::Frame::new(RgbaImage::new(400, 200)));
+            image::Frames::new(Box::new(std::iter::repeat_with(frame).take(count)))
+        };
+        let small = shrunk(frames(2), 1600, 1 << 20).unwrap();
+        assert_eq!(small[1].image.dimensions(), (400, 200));
+        let long = shrunk(frames(10), 1600, 1 << 20).unwrap();
+        assert_eq!(long.len(), 10);
+        assert!(long.iter().map(|frame| frame.image.len()).sum::<usize>() <= 1 << 20);
+        assert!(long.iter().all(|frame| frame.image.dimensions() == (200, 100)));
+    }
 }

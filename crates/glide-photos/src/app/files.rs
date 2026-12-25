@@ -6,8 +6,8 @@ use iced::Task;
 
 use super::tasks::later;
 use super::{App, Message, Place, unix_now};
-use crate::edit::{self, Edit, Output};
-use crate::formats::{self, Family};
+use crate::edit;
+use crate::formats::Family;
 use crate::i18n::Key;
 use crate::library::{self, Photo};
 
@@ -87,11 +87,7 @@ impl App {
             move || {
                 let mut done = 0;
                 for path in &writable {
-                    let Some(output) = Output::of(path) else { continue };
-                    let Ok(image) = image::open(path) else { continue };
-                    let image = formats::oriented(image, formats::orientation(path)).into_rgba8();
-                    let turned = edit::geometry(&image, &Edit { turns: turns % 4, ..Edit::default() });
-                    if edit::write(&turned, path, output).is_ok() {
+                    if edit::turn_file(path, turns).is_ok() {
                         done += 1;
                     }
                 }

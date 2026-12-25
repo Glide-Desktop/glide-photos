@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Album {
     pub name: String,
     pub photos: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct Prefs {
     pub folders: Vec<PathBuf>,
     pub albums: Vec<Album>,
@@ -41,10 +41,22 @@ pub fn path() -> Option<PathBuf> {
 
 #[must_use]
 pub fn load() -> Prefs {
-    path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default()
+    path().map(|path| load_from(&path)).unwrap_or_default()
+}
+
+fn load_from(file: &Path) -> Prefs {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Prefs::default();
+    };
+    toml::from_str(&text).unwrap_or_else(|error| {
+        // The next save replaces the file, so the albums in it need a copy first.
+        let backup = file.with_extension("toml.broken");
+        tracing::error!(%error, backup = %backup.display(), "the photo settings cannot be read");
+        if let Err(error) = std::fs::copy(file, &backup) {
+            tracing::error!(%error, "could not back the photo settings up");
+        }
+        Prefs::default()
+    })
 }
 
 pub fn save_to(file: &Path, prefs: &Prefs) -> std::io::Result<()> {
@@ -101,6 +113,19 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_keys_are_skipped_and_a_broken_file_is_backed_up() {
+        let file = std::env::temp_dir().join(format!("glide-photos-prefs-{}.toml", std::process::id()));
+        std::fs::write(&file, "zoom = 5\nfrom-the-future = true\n").unwrap();
+        assert_eq!(load_from(&file).zoom, 5);
+        std::fs::write(&file, "zoom = \"wide\"").unwrap();
+        assert_eq!(load_from(&file), Prefs::default());
+        let backup = file.with_extension("toml.broken");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "zoom = \"wide\"");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&backup);
+    }
 
     #[test]
     fn prefs_round_trip_through_toml_and_keep_albums_unique() {

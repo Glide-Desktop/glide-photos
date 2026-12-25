@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::{DynamicImage, ImageEncoder, Rgba, RgbaImage};
+
+use crate::formats::{self, Carried};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Slider {
@@ -435,21 +437,44 @@ pub fn copy_path(original: &Path, stem: &str, output: Output) -> PathBuf {
     candidate
 }
 
-pub fn write(image: &RgbaImage, path: &Path, output: Output) -> Result<(), String> {
-    let partial = path.with_extension(format!("{}.{}.part", output.extension(), std::process::id()));
-    let result = match output {
+/// Writes `image` over `path` in one step, together with the metadata of the photo it came from.
+pub fn write(image: &DynamicImage, path: &Path, output: Output, carried: Carried) -> Result<(), String> {
+    use image::codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder};
+    replace_file(path, |writer| match output {
         Output::Jpeg => {
-            let rgb = DynamicImage::ImageRgba8(image.clone()).into_rgb8();
-            std::fs::File::create(&partial).map_err(|e| e.to_string()).and_then(|file| {
-                let mut writer = std::io::BufWriter::new(file);
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92)
-                    .encode_image(&rgb)
-                    .map_err(|e| e.to_string())
-            })
+            let encoder = JpegEncoder::new_with_quality(writer, 92);
+            encode(encoder, &DynamicImage::ImageRgb8(image.to_rgb8()), carried)
         }
-        Output::Png => image.save_with_format(&partial, image::ImageFormat::Png).map_err(|e| e.to_string()),
-        Output::Webp => image.save_with_format(&partial, image::ImageFormat::WebP).map_err(|e| e.to_string()),
-    };
+        Output::Png => encode(PngEncoder::new(writer), image, carried),
+        Output::Webp => encode(WebPEncoder::new_lossless(writer), &DynamicImage::ImageRgba8(image.to_rgba8()), carried),
+    })
+}
+
+fn encode(mut encoder: impl ImageEncoder, image: &DynamicImage, carried: Carried) -> Result<(), String> {
+    if let Some(exif) = carried.exif {
+        let _ = encoder.set_exif_metadata(exif);
+    }
+    // A CMYK or grey profile does not describe the pixels once they became RGB.
+    let space: &[u8] = if image.color().has_color() { b"RGB " } else { b"GRAY" };
+    if let Some(icc) = carried.icc.filter(|icc| icc.get(16..20) == Some(space)) {
+        let _ = encoder.set_icc_profile(icc);
+    }
+    image.write_with_encoder(encoder).map_err(|e| e.to_string())
+}
+
+pub fn replace_file(
+    path: &Path, fill: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.part", std::process::id()));
+    let partial = path.with_file_name(name);
+    let result = std::fs::File::create(&partial).map_err(|e| e.to_string()).and_then(|file| {
+        let mut writer = std::io::BufWriter::new(file);
+        fill(&mut writer)?;
+        // Dropping the writer would hide a full disk and put a cut-off file over the original.
+        writer.flush().and_then(|()| writer.get_ref().sync_all()).map_err(|e| e.to_string())
+    });
     match result.and_then(|()| std::fs::rename(&partial, path).map_err(|e| e.to_string())) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -457,6 +482,26 @@ pub fn write(image: &RgbaImage, path: &Path, output: Output) -> Result<(), Strin
             Err(error)
         }
     }
+}
+
+/// Turns a photo in its own file and keeps everything else in it.
+pub fn turn_file(path: &Path, turns: u8) -> Result<(), String> {
+    let output = Output::of(path).ok_or("format")?;
+    let orientation = formats::orientation(path);
+    if output == Output::Jpeg {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if let Some(turned) = formats::reoriented_jpeg(&bytes, formats::turned_orientation(orientation, turns)) {
+            return replace_file(path, |writer| std::io::Write::write_all(writer, &turned).map_err(|e| e.to_string()));
+        }
+    }
+    let image = formats::oriented(image::open(path).map_err(|e| e.to_string())?, orientation);
+    let turned = match turns % 4 {
+        1 => image.rotate90(),
+        2 => image.rotate180(),
+        3 => image.rotate270(),
+        _ => return Ok(()),
+    };
+    write(&turned, path, output, Carried::of(path))
 }
 
 #[cfg(test)]
@@ -525,11 +570,36 @@ mod tests {
         let path = copy_path(&original, "a (edited)", Output::Jpeg);
         assert_eq!(path, dir.join("a (edited) 2.jpg"));
         let image = RgbaImage::from_pixel(4, 4, Rgba([255, 0, 128, 255]));
-        write(&image, &path, Output::Jpeg).unwrap();
+        write(&image.clone().into(), &path, Output::Jpeg, Carried::default()).unwrap();
         assert_eq!(image::image_dimensions(&path).unwrap(), (4, 4));
         let bins = histogram(&image);
         assert_eq!(bins[0][BINS - 1], 16);
         assert_eq!(bins[1][0], 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turning_a_photo_keeps_its_depth_and_metadata() {
+        let dir = std::env::temp_dir().join(format!("glide-photos-turn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exif = b"MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+        let mut icc = vec![0; 128];
+        icc[16..20].copy_from_slice(b"RGB ");
+        let carried = Carried { exif: Some(exif), icc: Some(icc) };
+        for (name, output) in [("a.png", Output::Png), ("a.webp", Output::Webp), ("a.jpg", Output::Jpeg)] {
+            let path = dir.join(name);
+            let deep = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(6, 4, image::Rgb([1, 300, 65535])));
+            write(&deep, &path, output, carried.clone()).unwrap();
+            assert_eq!(formats::orientation(&path), 6, "{name}");
+            turn_file(&path, 1).unwrap();
+            let kept = Carried::of(&path);
+            assert!(kept.icc.is_some() && kept.exif.is_some(), "{name}");
+            let (image, orientation) = (image::open(&path).unwrap(), formats::orientation(&path));
+            assert_eq!(formats::oriented(image.clone(), orientation).width(), 6, "{name}");
+            if output == Output::Png {
+                assert_eq!((image.color(), orientation), (image::ColorType::Rgb16, 1));
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

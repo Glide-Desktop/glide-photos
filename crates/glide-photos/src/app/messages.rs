@@ -70,7 +70,7 @@ pub enum Message {
     FolderMenu(PathBuf),
     Cards(Vec<(Card, usize)>),
     CopyCard(Card),
-    CardCopied(usize),
+    CardCopied(usize, usize),
     DismissCard(PathBuf),
     Eject(PathBuf),
     SavedPrefs,

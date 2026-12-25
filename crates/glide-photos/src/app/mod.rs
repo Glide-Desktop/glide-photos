@@ -247,9 +247,13 @@ impl App {
             Message::FolderMenu(folder) => self.folder_menu(folder, shell),
             Message::Cards(cards) => self.cards = cards,
             Message::CopyCard(card) => return self.copy_card(card, shell),
-            Message::CardCopied(n) => {
+            Message::CardCopied(done, asked) => {
                 self.copying = false;
-                Self::toast_template(shell, self.t(Key::Copied), n);
+                if done < asked {
+                    Self::toast_template(shell, self.t(Key::CopyFailed), asked - done);
+                } else {
+                    Self::toast_template(shell, self.t(Key::Copied), done);
+                }
                 return self.rescan();
             }
             Message::DismissCard(mount) => {

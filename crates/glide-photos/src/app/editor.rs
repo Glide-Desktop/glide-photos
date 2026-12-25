@@ -397,7 +397,8 @@ impl App {
                     let name = if name.is_empty() { "photo" } else { name };
                     (edit::copy_path(&photo.path, name, form.output), form.output)
                 };
-                edit::write(&result, &target, output).map(|()| target)
+                let carried = Output::of(&photo.path).map(|_| formats::Carried::of(&photo.path)).unwrap_or_default();
+                edit::write(&result.into(), &target, output, carried).map(|()| target)
             },
             move |result| Message::Saved(result, replace),
         )

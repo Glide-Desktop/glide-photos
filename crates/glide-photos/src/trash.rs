@@ -1,3 +1,4 @@
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +34,8 @@ fn decode(text: &str) -> PathBuf {
     while index < bytes.len() {
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
-            && let Ok(value) = u8::from_str_radix(&text[index + 1..index + 3], 16)
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3])
+            && let Ok(value) = u8::from_str_radix(hex, 16)
         {
             out.push(value);
             index += 3;
@@ -42,7 +44,7 @@ fn decode(text: &str) -> PathBuf {
         out.push(bytes[index]);
         index += 1;
     }
-    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    std::ffi::OsString::from_vec(out).into()
 }
 
 fn stamp() -> String {
@@ -136,6 +138,12 @@ pub fn purge(item: &Trashed) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stray_percent_sign_before_other_letters_is_kept() {
+        assert_eq!(decode("/a/100%їжак%20x"), PathBuf::from("/a/100%їжак x"));
+        assert_eq!(decode("/a/5%"), PathBuf::from("/a/5%"));
+    }
 
     #[test]
     fn photos_go_to_the_trash_with_their_origin_and_come_back() {
