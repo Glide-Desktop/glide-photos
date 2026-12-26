@@ -4,7 +4,6 @@ use iced::Task;
 use iced::widget::image::Handle;
 
 use super::{App, Message, Place, Scale};
-use crate::library;
 
 #[derive(Debug, Clone)]
 pub struct Morph {
@@ -85,15 +84,9 @@ impl App {
         if !grid || matches!(self.place, Place::Albums | Place::Trash) {
             return None;
         }
-        let shown = self.shown();
         let (columns, side) = self.grid();
-        let grouped = !self.searching();
-        let groups = if grouped {
-            library::by_day(&self.photos, &shown)
-        } else {
-            vec![library::Group { date: library::Date::default(), items: shown }]
-        };
-        let head = if grouped { crate::view::GROUP_HEAD } else { 0.0 };
+        let groups = self.groups();
+        let head = if self.searching() { 0.0 } else { crate::view::GROUP_HEAD };
         let step = side + crate::view::GAP;
         let origin = self.grid_origin();
         let mut top = 0.0;

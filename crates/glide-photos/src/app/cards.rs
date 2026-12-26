@@ -1,17 +1,51 @@
 use std::collections::HashSet;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use glide_sdk::Shell;
 use iced::Task;
+use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
 use super::tasks::later;
-use super::{App, Message};
+use super::{App, Message, Place};
 use crate::formats;
 use crate::i18n::Key;
 use crate::library::{self, Card, Photo};
 
+const MOUNT_SETTLE: Duration = Duration::from_millis(300);
+
+pub(super) fn mount_changes() -> UnboundedReceiver<()> {
+    let (sender, receiver) = unbounded();
+    let spawned = std::thread::Builder::new().name("glide-photos-mounts".into()).spawn(move || {
+        let Ok(table) = std::fs::File::open("/proc/self/mountinfo") else {
+            return;
+        };
+        loop {
+            let mut watch = libc::pollfd { fd: table.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
+            // SAFETY: `watch` is one valid pollfd for the whole call, and `table` keeps its descriptor open.
+            if unsafe { libc::poll(&raw mut watch, 1, -1) } < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            std::thread::sleep(MOUNT_SETTLE);
+            if sender.unbounded_send(()).is_err() {
+                return;
+            }
+        }
+    });
+    if let Err(error) = spawned {
+        tracing::warn!("photos: could not watch for camera cards: {error}");
+    }
+    receiver
+}
+
 impl App {
-    pub(super) fn poll_cards() -> Task<Message> {
+    pub(super) fn poll_cards(&mut self) -> Task<Message> {
+        self.card_poll += 1;
+        let poll = self.card_poll;
         later(
             || {
                 let pictures = library::user_dir("XDG_PICTURES_DIR").unwrap_or_default();
@@ -23,18 +57,31 @@ impl App {
                     })
                     .collect()
             },
-            Message::Cards,
+            move |cards| Message::Cards(poll, cards),
         )
     }
 
-    pub(super) fn card_scanned(&mut self, found: Vec<Photo>) -> Task<Message> {
+    pub(super) fn cards_found(&mut self, poll: u64, cards: Vec<(Card, usize)>) -> Task<Message> {
+        if poll != self.card_poll {
+            return Task::none();
+        }
+        self.cards = cards;
+        let mounted = |path: &Path| self.cards.iter().any(|(card, _)| path.starts_with(&card.dcim));
+        let left = matches!(&self.place, Place::Card(dcim) if !mounted(dcim));
+        if self.photos.iter().any(|photo| photo.from_card && !mounted(&photo.path)) {
+            let kept = |photo: &&Photo| !photo.from_card || mounted(&photo.path);
+            let photos = self.photos.iter().filter(kept).cloned().collect();
+            self.replace_photos(photos);
+        }
+        if left { self.go(Place::Library) } else { Task::none() }
+    }
+
+    pub(super) fn card_scanned(&mut self, found: Vec<Photo>) {
         let known: HashSet<&PathBuf> = self.photos.iter().map(|photo| &photo.path).collect();
-        let fresh: Vec<Photo> = found.into_iter().filter(|photo| !known.contains(&photo.path)).collect();
-        let paths: Vec<PathBuf> = fresh.iter().map(|photo| photo.path.clone()).collect();
-        let mut all = std::mem::take(&mut self.photos);
-        all.extend(fresh);
-        self.replace_photos(all);
-        self.want_thumbs(paths)
+        let fresh = found.into_iter().filter(|photo| !known.contains(&photo.path));
+        let fresh = fresh.map(|photo| Photo { from_card: true, ..photo });
+        let photos = self.photos.iter().cloned().chain(fresh).collect();
+        self.replace_photos(photos);
     }
 
     pub(super) fn copy_card(&mut self, card: Card, shell: &mut Shell<Message>) -> Task<Message> {

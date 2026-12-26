@@ -1,6 +1,3 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
-
 use glide_sdk::theme::{SP1, SP3, SP5, TextStyle};
 use glide_sdk::widget::{self as ui, CoverCard};
 use iced::widget::{Column, Space, column, container, mouse_area, row, scrollable};
@@ -90,15 +87,14 @@ fn my_albums(app: &App) -> Column<'_, Message> {
     let columns = 5usize;
     let side = ((width - 20.0 * (columns as f32 - 1.0)) / columns as f32).floor();
     let query = app.query.trim().to_lowercase();
-    let library: HashSet<&PathBuf> = app.photos.iter().map(|photo| &photo.path).collect();
     let mine: Vec<Element<'_, Message>> = app
         .prefs
         .albums
         .iter()
+        .zip(app.album_photos())
         .enumerate()
-        .filter(|(_, album)| query.is_empty() || album.name.to_lowercase().contains(&query))
-        .map(|(index, album)| {
-            let present: Vec<&PathBuf> = album.photos.iter().filter(|path| library.contains(path)).collect();
+        .filter(|(_, (album, _))| query.is_empty() || album.name.to_lowercase().contains(&query))
+        .map(|(index, (album, present))| {
             let pictures: Vec<_> = if present.len() >= 4 {
                 present.iter().take(4).map(|path| app.thumb(path)).collect()
             } else {
@@ -132,7 +128,7 @@ fn smart_albums(app: &App) -> Column<'_, Message> {
     let smart: Vec<Element<'_, Message>> = Smart::ALL
         .into_iter()
         .map(|smart| {
-            let n = app.photos.iter().filter(|photo| smart.holds(photo, now)).count();
+            let n = app.photos.iter().filter(|photo| !photo.from_card && smart.holds(photo, now)).count();
             let line = row![
                 ui::icon_tile(smart_icon(smart), smart_tint(smart), 30.0),
                 column![

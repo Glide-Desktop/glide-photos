@@ -133,6 +133,8 @@ glide_sdk::catalogue! {
     ColourLabel => "Colour", "Колір";
     FolderLabel => "Folder", "Тека";
     Megapixels => "Mp", "Мп";
+    Seconds => "s", "с";
+    Millimetres => "mm", "мм";
     Embedded => "embedded preview", "вбудоване прев'ю";
     ToneMapped => "tone-mapped", "тональне відображення";
     Converted => "through a system decoder", "через системний декодер";
@@ -364,9 +366,28 @@ pub fn bytes(lang: Lang, bytes: u64) -> String {
     format!("{text} {unit}")
 }
 
+#[must_use]
+pub fn exposure(lang: Lang, seconds: f64) -> String {
+    if seconds <= 0.0 {
+        "0".into()
+    } else if seconds >= 1.0 {
+        format!("{} {}", crate::formats::trim(seconds), Key::Seconds.text(lang))
+    } else {
+        format!("1/{}", (1.0 / seconds).round())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_times_follow_the_language() {
+        assert_eq!(exposure(Lang::En, 2.5), "2.5 s");
+        assert_eq!(exposure(Lang::Uk, 2.0), "2 с");
+        assert_eq!(exposure(Lang::En, 1.0 / 250.0), "1/250");
+        assert_eq!(exposure(Lang::En, 0.0), "0");
+    }
 
     #[test]
     fn days_read_as_today_yesterday_or_a_dated_name() {

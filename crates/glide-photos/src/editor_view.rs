@@ -100,10 +100,13 @@ fn stage<'a>(app: &'a App, editor: &'a Editor) -> Element<'a, Message> {
                 let rect = CropRect { x: crop.x, y: crop.y, w: crop.w, h: crop.h };
                 let original = size.0.max(1) as f32 / size.1.max(1) as f32;
                 let ratio = editor.edit.ratio.value(original, editor.edit.portrait);
-                let overlay = ui::crop_overlay(rect, ratio, original, w, h, |rect| event(EditorEvent::Crop(rect)));
+                let size = iced::Size::new(w, h);
+                let change = |rect| event(EditorEvent::Crop(rect));
+                let released = Some(event(EditorEvent::Release));
+                let overlay = ui::crop_overlay_with(rect, ratio, original, size, change, released.clone());
                 column![
                     stack![image(handle.clone()).width(w).height(h), overlay],
-                    ui::straighten_dial(editor.edit.tilt, |degrees| event(EditorEvent::Tilt(degrees))),
+                    ui::straighten_dial_with(editor.edit.tilt, |degrees| event(EditorEvent::Tilt(degrees)), released),
                 ]
                 .spacing(SP4)
                 .align_x(Alignment::Center)

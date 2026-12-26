@@ -5,9 +5,17 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 
 #[must_use]
 pub fn orientation(path: &Path) -> u32 {
-    exif(path)
-        .and_then(|exif| exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0))
-        .unwrap_or(1)
+    exif(path).map_or(1, |exif| orientation_in(&exif))
+}
+
+#[must_use]
+pub fn orientation_in(exif: &exif::Exif) -> u32 {
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY).and_then(|field| field.value.get_uint(0)).unwrap_or(1)
+}
+
+#[must_use]
+pub const fn oriented_size((width, height): (u32, u32), orientation: u32) -> (u32, u32) {
+    if matches!(orientation, 5..=8) { (height, width) } else { (width, height) }
 }
 
 /// What a photo carries besides pixels, so that a rewritten file can keep it.
@@ -136,9 +144,9 @@ pub fn exif_from_bytes(bytes: &[u8]) -> Option<exif::Exif> {
 pub struct Camera {
     pub model: Option<String>,
     pub aperture: Option<String>,
-    pub exposure: Option<String>,
+    pub exposure: Option<f64>,
     pub iso: Option<String>,
-    pub focal: Option<String>,
+    pub focal: Option<u32>,
     pub taken: Option<(i32, u32, u32, u32, u32)>,
     pub gps: Option<(f64, f64)>,
 }
@@ -156,31 +164,22 @@ pub fn camera(exif: &exif::Exif) -> Camera {
         let value = f64::from(n) / f64::from(d);
         format!("ƒ/{}", trim(value))
     });
-    let exposure = rational(exif::Tag::ExposureTime).filter(|(_, d)| *d != 0).map(|(n, d)| {
-        if n == 0 {
-            "0".into()
-        } else if n >= d {
-            format!("{} с", trim(f64::from(n) / f64::from(d)))
-        } else {
-            format!("1/{}", (f64::from(d) / f64::from(n)).round())
-        }
-    });
+    let exposure = rational(exif::Tag::ExposureTime).filter(|(_, d)| *d != 0).map(|(n, d)| f64::from(n) / f64::from(d));
     let iso =
         field(exif::Tag::PhotographicSensitivity).and_then(|field| field.value.get_uint(0)).map(|v| format!("ISO {v}"));
     let focal = rational(exif::Tag::FocalLengthIn35mmFilm)
         .or_else(|| rational(exif::Tag::FocalLength))
         .filter(|(_, d)| *d != 0)
-        .map(|(n, d)| format!("{} мм", (f64::from(n) / f64::from(d)).round()))
-        .or_else(|| {
-            field(exif::Tag::FocalLengthIn35mmFilm).and_then(|field| field.value.get_uint(0)).map(|v| format!("{v} мм"))
-        });
+        .map(|(n, d)| (f64::from(n) / f64::from(d)).round() as u32)
+        .or_else(|| field(exif::Tag::FocalLengthIn35mmFilm).and_then(|field| field.value.get_uint(0)));
     let taken =
         text(exif::Tag::DateTimeOriginal).or_else(|| text(exif::Tag::DateTime)).and_then(|value| parse_stamp(&value));
     let gps = gps(exif);
     Camera { model, aperture, exposure, iso, focal, taken, gps }
 }
 
-fn trim(value: f64) -> String {
+#[must_use]
+pub fn trim(value: f64) -> String {
     let rounded = (value * 10.0).round() / 10.0;
     if (rounded - rounded.trunc()).abs() < f64::EPSILON {
         format!("{}", rounded as i64)

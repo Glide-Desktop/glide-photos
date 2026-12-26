@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use glide_sdk::Tone;
 use glide_sdk::anim::{Speed, animate};
 use glide_sdk::theme::{SP2, SP3, SP4, SP5, TextStyle};
@@ -7,7 +9,7 @@ use iced::{Alignment, Element, Fill, Padding};
 
 use super::albums::albums;
 use super::wrapped;
-use crate::app::{App, Message, Place, Scale};
+use crate::app::{App, Message, Place, Scale, Section, cells};
 use crate::formats::Family;
 use crate::i18n::{self, Key};
 use crate::icons::Icon;
@@ -84,7 +86,7 @@ fn library_body<'a>(app: &'a App, shown: &[usize]) -> Element<'a, Message> {
     let paint = app.paint;
     if !app.scanned && app.photos.is_empty() {
         container(ui::busy_label(&paint, app.t(Key::Indexing))).center(Fill).into()
-    } else if app.photos.is_empty() && app.place == Place::Library {
+    } else if app.photos.iter().all(|photo| photo.from_card) && app.place == Place::Library {
         ui::empty_state(
             &paint,
             Icon::Image,
@@ -116,10 +118,10 @@ fn library_body<'a>(app: &'a App, shown: &[usize]) -> Element<'a, Message> {
         };
         ui::empty_state(&paint, Icon::Albums, app.t(title), app.t(body), None)
     } else if app.searching() {
-        grid(app, shown, false)
+        grid(app)
     } else {
         match app.scale {
-            Scale::All => grid(app, shown, true),
+            Scale::All => grid(app),
             Scale::Months => periods(app, shown, true),
             Scale::Years => periods(app, shown, false),
         }
@@ -148,29 +150,29 @@ fn search_head<'a>(app: &'a App, shown: &[usize]) -> Element<'a, Message> {
     let query = app.query.trim().to_lowercase();
     if !query.is_empty() && !shown.is_empty() {
         let mut hints: Vec<Element<'_, Message>> = Vec::new();
-        for (index, album) in app.prefs.albums.iter().enumerate() {
+        for (index, (album, photos)) in app.prefs.albums.iter().zip(app.album_photos()).enumerate() {
             if album.name.to_lowercase().contains(&query) {
                 hints.push(suggestion(
                     app,
                     Icon::Albums,
                     &album.name,
                     app.t(Key::Album),
-                    album.photos.len(),
+                    photos.len(),
                     Message::Go(Place::Album(index)),
                 ));
             }
         }
-        for root in app.prefs.roots() {
+        for root in app.roots() {
             let name = root.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             if name.to_lowercase().contains(&query) {
-                let count = app.photos.iter().filter(|photo| photo.path.starts_with(&root)).count();
+                let count = app.photos.iter().filter(|photo| photo.path.starts_with(root)).count();
                 hints.push(suggestion(
                     app,
                     Icon::Folder,
                     &name,
                     app.t(Key::Place),
                     count,
-                    Message::Go(Place::Folder(root)),
+                    Message::Go(Place::Folder(root.clone())),
                 ));
             }
         }
@@ -229,37 +231,29 @@ fn tile(app: &App, index: usize, side: f32) -> Element<'_, Message> {
     )
 }
 
-fn grid<'a>(app: &'a App, shown: &[usize], grouped: bool) -> Element<'a, Message> {
+fn tiles<'a>(
+    rows: &Range<usize>, columns: usize, count: usize, side: f32, tile: impl Fn(usize) -> Element<'a, Message>,
+) -> Column<'a, Message> {
+    let space = |rows: usize| (rows > 0).then(|| Space::new().height(rows as f32 * (side + GAP) - GAP).into());
+    let line = |row: usize| Row::with_children(cells(&(row..row + 1), columns, count).map(&tile)).spacing(GAP).into();
+    Column::new()
+        .spacing(GAP)
+        .extend(space(rows.start))
+        .extend(rows.clone().map(line))
+        .extend(space(count.div_ceil(columns) - rows.end))
+}
+
+fn grid(app: &App) -> Element<'_, Message> {
     let paint = app.paint;
     let (columns, side) = app.grid();
-    let groups: Vec<library::Group> = if grouped {
-        library::by_day(&app.photos, shown)
-    } else {
-        vec![library::Group { date: library::Date::default(), items: shown.to_vec() }]
-    };
-    let low = app.scroll - app.viewport;
-    let high = app.scroll + app.viewport * 2.0;
-    let mut y = 0.0;
+    let (sections, below) = app.sections(app.window.size.height);
     let mut column = Column::new();
-    let mut skipped = 0.0;
-    for (number, group) in groups.iter().enumerate() {
-        let height = if grouped {
-            group_height(group.items.len(), columns, side)
-        } else {
-            group_height(group.items.len(), columns, side) - GROUP_HEAD
-        };
-        if y + height < low || y > high {
-            skipped += height;
-            y += height;
-            continue;
-        }
-        if skipped > 0.0 {
-            column = column.push(Space::new().height(skipped));
-            skipped = 0.0;
+    for Section { number, group, above, rows } in sections {
+        if above > 0.0 {
+            column = column.push(Space::new().height(above));
         }
         let mut section = Column::new().spacing(0);
-        if grouped {
-            let all = group.items.iter().all(|&i| app.selected.contains(&app.photos[i].path));
+        if !app.searching() {
             let mut head = row![
                 ui::text(i18n::date(app.lang, group.date, app.today), TextStyle::T3).color(paint.fg_1()),
                 ui::text(folder_line(app, &group.items), TextStyle::CALL).color(paint.fg_2()),
@@ -268,6 +262,7 @@ fn grid<'a>(app: &'a App, shown: &[usize], grouped: bool) -> Element<'a, Message
             .spacing(10)
             .align_y(Alignment::Center);
             if app.selecting {
+                let all = group.items.iter().all(|&i| app.selected.contains(&app.photos[i].path));
                 head = head.push(ui::link(
                     &paint,
                     app.t(if all { Key::DeselectDay } else { Key::SelectDay }),
@@ -276,16 +271,12 @@ fn grid<'a>(app: &'a App, shown: &[usize], grouped: bool) -> Element<'a, Message
             }
             section = section.push(container(head).height(GROUP_HEAD).align_y(Alignment::Center).padding([0.0, 2.0]));
         }
-        let mut rows = Column::new().spacing(GAP);
-        for chunk in group.items.chunks(columns) {
-            rows = rows.push(Row::with_children(chunk.iter().map(|&index| tile(app, index, side))).spacing(GAP));
-        }
-        section = section.push(rows).push(Space::new().height(SP2));
+        let tiles = tiles(&rows, columns, group.items.len(), side, |cell| tile(app, group.items[cell], side));
+        section = section.push(tiles).push(Space::new().height(SP2));
         column = column.push(section);
-        y += height;
     }
-    if skipped > 0.0 {
-        column = column.push(Space::new().height(skipped));
+    if below > 0.0 {
+        column = column.push(Space::new().height(below));
     }
     let list = scrollable(container(column.width(Fill)).padding(Padding::from([0.0, SP5])))
         .id(GRID_ID)
@@ -353,27 +344,25 @@ pub(super) fn trash(app: &App) -> Element<'_, Message> {
         return ui::empty_state(&paint, Icon::Trash, app.t(Key::EmptyTrash), app.t(Key::EmptyTrashBody), None);
     }
     let (columns, side) = app.grid();
-    let mut rows = Column::new().spacing(GAP);
-    for chunk in app.trash.chunks(columns) {
-        rows = rows.push(
-            Row::with_children(chunk.iter().map(|item| {
-                ui::photo_tile(
-                    &paint,
-                    Tile {
-                        picture: app.thumb(&item.file),
-                        side,
-                        badge: None,
-                        favourite: false,
-                        picked: None,
-                        on_press: Some(Message::TrashMenu(item.clone())),
-                        on_right: Some(Message::TrashMenu(item.clone())),
-                        label: "",
-                    },
-                )
-            }))
-            .spacing(GAP),
-        );
-    }
+    let rows = tiles(&app.trash_rows(app.window.size.height), columns, app.trash.len(), side, |cell| {
+        let item = &app.trash[cell];
+        ui::photo_tile(
+            &paint,
+            Tile {
+                picture: app.thumb(&item.file),
+                side,
+                badge: None,
+                favourite: false,
+                picked: None,
+                on_press: Some(Message::TrashMenu(item.clone())),
+                on_right: Some(Message::TrashMenu(item.clone())),
+                label: "",
+            },
+        )
+    });
     let note = ui::text(app.t(Key::EmptyTrashBody), TextStyle::CALL).color(paint.fg_2());
-    scrollable(column![note, rows].spacing(SP3).padding(Padding::from([SP4, SP5]))).height(Fill).into()
+    scrollable(column![note, rows].spacing(SP3).padding(Padding::from([SP4, SP5])))
+        .on_scroll(|viewport| Message::Scrolled(viewport.bounds(), viewport.absolute_offset().y))
+        .height(Fill)
+        .into()
 }

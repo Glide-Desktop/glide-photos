@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use glide_sdk::window::{Action, Frame};
@@ -10,7 +11,7 @@ use image::{Rgba32FImage, RgbaImage};
 
 use super::tasks::later;
 use super::{App, Message, ViewerEvent, writable};
-use crate::formats::{self, Camera, Failure, Note, Request};
+use crate::formats::{self, Camera, Failure, Family, Note, Request};
 use crate::i18n::Key;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,13 @@ pub enum Backdrop {
 pub const SLIDE: Duration = Duration::from_secs(4);
 pub const IDLE_CHROME: Duration = Duration::from_secs(2);
 const VIEW_SIDE: u32 = 4096;
+const VECTOR_DENSITY: f32 = 2.0;
+
+#[derive(Debug, Default)]
+pub struct Decodes {
+    newest: AtomicU64,
+    turns: [Mutex<()>; 2],
+}
 
 #[derive(Debug, Clone)]
 pub struct Loaded {
@@ -47,6 +55,8 @@ pub struct Viewer {
     pub playing: bool,
     pub page: u32,
     pub exposure: f32,
+    pub toning: bool,
+    pub density: f32,
     pub zoom: Option<f32>,
     pub info: bool,
     pub chrome: bool,
@@ -62,6 +72,10 @@ impl Viewer {
     #[must_use]
     pub fn current(&self) -> Option<usize> {
         self.list.get(self.at).copied()
+    }
+
+    pub fn film(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.list.iter().copied().enumerate().skip(self.at.saturating_sub(12)).take(25)
     }
 }
 
@@ -86,9 +100,14 @@ pub fn loaded_from(path: PathBuf, decoded: formats::Decoded) -> Loaded {
 
 impl App {
     pub(super) fn open(&mut self, index: usize) -> Task<Message> {
-        let list = self.shown();
-        let at = list.iter().position(|&i| i == index).unwrap_or(0);
-        let list = if list.is_empty() { vec![index] } else { list };
+        let shown = self.shown();
+        match shown.iter().position(|&i| i == index) {
+            Some(at) => self.open_list(shown.to_vec(), at),
+            None => self.open_list(vec![index], 0),
+        }
+    }
+
+    pub(super) fn open_list(&mut self, list: Vec<usize>, at: usize) -> Task<Message> {
         self.viewer = Some(Viewer {
             list,
             at,
@@ -98,6 +117,8 @@ impl App {
             playing: true,
             page: 0,
             exposure: 0.0,
+            toning: false,
+            density: VECTOR_DENSITY,
             zoom: None,
             info: false,
             chrome: true,
@@ -112,36 +133,69 @@ impl App {
     }
 
     pub(super) fn load_current(&mut self) -> Task<Message> {
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.failure = None;
+            viewer.frame = 0;
+            viewer.zoom = None;
+            viewer.density = VECTOR_DENSITY;
+        }
+        self.decode_current()
+    }
+
+    fn decode_current(&mut self) -> Task<Message> {
         self.generation += 1;
         let generation = self.generation;
         let Some(viewer) = self.viewer.as_mut() else {
             return Task::none();
         };
         viewer.generation = generation;
-        viewer.failure = None;
-        viewer.frame = 0;
-        viewer.zoom = None;
         let Some(index) = viewer.current() else {
             return Task::none();
         };
         let photo = self.photos[index].clone();
-        let page = viewer.page;
-        let strip: Vec<PathBuf> = viewer
-            .list
-            .iter()
-            .skip(viewer.at.saturating_sub(12))
-            .take(25)
-            .map(|&i| self.photos[i].path.clone())
-            .collect();
-        let decode = later(
+        let (page, density) = (viewer.page, viewer.density);
+        let decodes = self.decodes.clone();
+        decodes.newest.store(generation, Ordering::Relaxed);
+        later(
             move || {
-                let request =
-                    Request { path: &photo.path, format: photo.format, max_side: Some(VIEW_SIDE), page, animate: true };
-                formats::decode(&request).map(|decoded| Box::new(loaded_from(photo.path.clone(), decoded)))
+                let stale = || decodes.newest.load(Ordering::Relaxed) != generation;
+                let turn = &decodes.turns[(generation % 2) as usize];
+                let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+                if stale() {
+                    return None;
+                }
+                let request = Request {
+                    path: &photo.path,
+                    format: photo.format,
+                    max_side: Some(VIEW_SIDE),
+                    page,
+                    animate: true,
+                    density: Some(density),
+                    stop: &stale,
+                };
+                Some(formats::decode(&request).map(|decoded| Box::new(loaded_from(photo.path.clone(), decoded))))
             },
-            move |result| Message::Decoded(generation, result),
-        );
-        Task::batch([decode, self.want_thumbs(strip)])
+            move |result| result.map_or(Message::Ignore, |result| Message::Decoded(generation, result)),
+        )
+    }
+
+    fn sharpen(&mut self) -> Task<Message> {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Task::none();
+        };
+        let vector = viewer.current().is_some_and(|index| self.photos[index].format.family == Family::Vector);
+        let (Some(loaded), Some(zoom), true) = (&viewer.loaded, viewer.zoom, vector) else {
+            return Task::none();
+        };
+        let most = VIEW_SIDE as f32 / loaded.size.0.max(loaded.size.1).max(1) as f32;
+        let needed = (zoom * VECTOR_DENSITY).min(most);
+        if viewer.density >= needed {
+            return Task::none();
+        }
+        while viewer.density < needed {
+            viewer.density *= 2.0;
+        }
+        self.decode_current()
     }
 
     fn viewer_menu(&self) -> Vec<Item<Message>> {
@@ -174,8 +228,9 @@ impl App {
         ]
     }
 
-    pub(super) fn decoded(&mut self, generation: u64, result: Result<Box<Loaded>, Failure>) {
+    pub(super) fn decoded(&mut self, generation: u64, result: Result<Box<Loaded>, Failure>) -> Task<Message> {
         if let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.generation == generation) {
+            viewer.toning = false;
             match result {
                 Ok(loaded) => {
                     if loaded.pages > 1 {
@@ -183,6 +238,7 @@ impl App {
                     }
                     viewer.exposure = 0.0;
                     viewer.loaded = Some(*loaded);
+                    return self.sharpen();
                 }
                 Err(failure) => {
                     viewer.loaded = None;
@@ -190,17 +246,38 @@ impl App {
                 }
             }
         }
+        Task::none()
     }
 
-    pub(super) fn exposed(&mut self, generation: u64, handle: Handle) {
-        if let Some(loaded) = self
-            .viewer
-            .as_mut()
-            .filter(|viewer| viewer.generation == generation)
-            .and_then(|viewer| viewer.loaded.as_mut())
-        {
-            loaded.handle = handle;
-        }
+    fn tone(&mut self) -> Task<Message> {
+        let Some(viewer) = self.viewer.as_mut().filter(|viewer| !viewer.toning) else {
+            return Task::none();
+        };
+        let Some(hdr) = viewer.loaded.as_ref().and_then(|loaded| loaded.hdr.clone()) else {
+            return Task::none();
+        };
+        viewer.toning = true;
+        let exposure = viewer.exposure;
+        later(
+            move || {
+                let mapped = formats::tone_map(&hdr, exposure);
+                (Handle::from_rgba(mapped.width(), mapped.height(), mapped.into_raw()), hdr)
+            },
+            move |(handle, hdr)| Message::Exposed(hdr, exposure, handle),
+        )
+    }
+
+    pub(super) fn exposed(&mut self, hdr: &Arc<Rgba32FImage>, exposure: f32, handle: Handle) -> Task<Message> {
+        let Some(viewer) = self.viewer.as_mut() else {
+            return Task::none();
+        };
+        let shows = |loaded: &&mut Loaded| loaded.hdr.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, hdr));
+        let Some(loaded) = viewer.loaded.as_mut().filter(shows) else {
+            return Task::none();
+        };
+        loaded.handle = handle;
+        viewer.toning = false;
+        if viewer.exposure == exposure { Task::none() } else { self.tone() }
     }
 
     pub(super) fn set_caption(&mut self, text: String) -> Task<Message> {
@@ -216,15 +293,25 @@ impl App {
         Task::none()
     }
 
+    #[allow(clippy::too_many_lines)] // One arm per viewer event; each is short
     pub(super) fn viewer_event(&mut self, event: ViewerEvent, shell: &mut Shell<Message>) -> Task<Message> {
         let Some(viewer) = self.viewer.as_mut() else {
             return Task::none();
         };
-        viewer.moved = Instant::now();
-        if !viewer.slideshow {
-            viewer.chrome = true;
+        let by_itself = match event {
+            ViewerEvent::NextFrame => viewer.playing,
+            ViewerEvent::Moved => viewer.pointer == shell.pointer(),
+            _ => false,
+        };
+        if !by_itself {
+            viewer.pointer = shell.pointer();
+            viewer.moved = Instant::now();
+            if !viewer.slideshow {
+                viewer.chrome = true;
+            }
         }
         match event {
+            ViewerEvent::Moved => {}
             ViewerEvent::Back => {
                 if viewer.slideshow && self.window.frame == Frame::Fullscreen {
                     shell.window_action(Action::ToggleFullscreen);
@@ -261,6 +348,7 @@ impl App {
                     let next = if matches!(event, ViewerEvent::ZoomIn) { now * 1.25 } else { now / 1.25 };
                     viewer.zoom = Some(next.clamp(0.05, 8.0));
                 }
+                return self.sharpen();
             }
             ViewerEvent::Fit => viewer.zoom = None,
             ViewerEvent::Fullscreen => shell.window_action(Action::ToggleFullscreen),
@@ -288,16 +376,9 @@ impl App {
                 }
             }
             ViewerEvent::Exposure(exposure) => {
-                viewer.exposure = exposure;
-                if let Some(hdr) = viewer.loaded.as_ref().and_then(|loaded| loaded.hdr.clone()) {
-                    let generation = viewer.generation;
-                    return later(
-                        move || {
-                            let mapped = formats::tone_map(&hdr, exposure);
-                            Handle::from_rgba(mapped.width(), mapped.height(), mapped.into_raw())
-                        },
-                        move |handle| Message::Exposed(generation, handle),
-                    );
+                if viewer.exposure != exposure {
+                    viewer.exposure = exposure;
+                    return self.tone();
                 }
             }
             ViewerEvent::Backdrop(backdrop) => viewer.backdrop = backdrop,

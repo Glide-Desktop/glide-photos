@@ -47,11 +47,11 @@ pub(super) fn sidebar(app: &App) -> Element<'_, Message> {
         ui::section_title(&paint, app.t(Key::Folders), false),
     ]
     .spacing(2);
-    for root in app.prefs.roots() {
+    for root in app.roots() {
         let name =
             root.file_name().map_or_else(|| root.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
         let item: Element<'_, Message> = side_item(app, Icon::Folder, name, Place::Folder(root.clone()), None).into();
-        nav = nav.push(mouse_area(item).on_right_press(Message::FolderMenu(root)));
+        nav = nav.push(mouse_area(item).on_right_press(Message::FolderMenu(root.clone())));
     }
     nav = nav
         .push(ui::SidebarItem::new(&paint, app.t(Key::AddFolder)).glyph(Icon::Plus).on_press(Some(Message::AddFolder)));

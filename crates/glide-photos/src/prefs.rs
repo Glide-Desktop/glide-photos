@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,7 @@ pub struct Album {
 pub struct Prefs {
     pub folders: Vec<PathBuf>,
     pub albums: Vec<Album>,
-    pub favourites: Vec<PathBuf>,
+    pub favourites: BTreeSet<PathBuf>,
     pub captions: BTreeMap<PathBuf, String>,
     pub zoom: usize,
     pub dismissed_cards: Vec<PathBuf>,
@@ -26,7 +27,7 @@ impl Default for Prefs {
         Self {
             folders: Vec::new(),
             albums: Vec::new(),
-            favourites: Vec::new(),
+            favourites: BTreeSet::new(),
             captions: BTreeMap::new(),
             zoom: 3,
             dismissed_cards: Vec::new(),
@@ -69,25 +70,45 @@ pub fn save_to(file: &Path, prefs: &Prefs) -> std::io::Result<()> {
     std::fs::rename(&partial, file)
 }
 
-impl Prefs {
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug, Default)]
+struct Waiting {
+    writing: Mutex<()>,
+    newest: Mutex<Option<Prefs>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Unsaved(Arc<Waiting>);
+
+impl Unsaved {
     #[must_use]
-    pub fn roots(&self) -> Vec<PathBuf> {
-        if self.folders.is_empty() {
-            crate::library::user_dir("XDG_PICTURES_DIR").into_iter().collect()
-        } else {
-            self.folders.clone()
-        }
+    pub fn put(&self, prefs: Prefs) -> bool {
+        lock(&self.0.newest).replace(prefs).is_none()
     }
 
+    pub fn write(&self, file: &Path) -> std::io::Result<()> {
+        let _writing = lock(&self.0.writing);
+        let Some(prefs) = lock(&self.0.newest).take() else {
+            return Ok(());
+        };
+        save_to(file, &prefs)
+    }
+}
+
+impl Prefs {
     #[must_use]
     pub fn is_favourite(&self, path: &Path) -> bool {
-        self.favourites.iter().any(|known| known == path)
+        self.favourites.contains(path)
     }
 
     pub fn set_favourite(&mut self, path: &Path, on: bool) {
-        self.favourites.retain(|known| known != path);
         if on {
-            self.favourites.push(path.to_path_buf());
+            self.favourites.insert(path.to_path_buf());
+        } else {
+            self.favourites.remove(path);
         }
     }
 
@@ -101,8 +122,16 @@ impl Prefs {
         }
     }
 
+    pub fn join_albums_of(&mut self, source: &PathBuf, copy: &PathBuf) {
+        for album in self.albums.iter_mut().filter(|album| album.photos.contains(source)) {
+            if !album.photos.contains(copy) {
+                album.photos.push(copy.clone());
+            }
+        }
+    }
+
     pub fn forget(&mut self, path: &Path) {
-        self.favourites.retain(|known| known != path);
+        self.favourites.remove(path);
         self.captions.remove(path);
         for album in &mut self.albums {
             album.photos.retain(|known| known != path);
@@ -125,6 +154,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "zoom = \"wide\"");
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn only_the_newest_preferences_are_written_and_only_once() {
+        let file = std::env::temp_dir().join(format!("glide-photos-unsaved-{}.toml", std::process::id()));
+        let unsaved = Unsaved::default();
+        assert!(unsaved.put(Prefs { zoom: 1, ..Prefs::default() }), "the first change needs a write");
+        assert!(!unsaved.put(Prefs { zoom: 2, ..Prefs::default() }), "the write that waits takes this one too");
+        unsaved.write(&file).unwrap();
+        assert_eq!(load_from(&file).zoom, 2);
+        std::fs::remove_file(&file).unwrap();
+        unsaved.write(&file).unwrap();
+        assert!(!file.exists(), "nothing is left to write");
+        assert!(unsaved.put(Prefs::default()));
     }
 
     #[test]

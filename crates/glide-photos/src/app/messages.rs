@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use glide_sdk::window::Action;
 use iced::widget::image::Handle;
-use image::RgbaImage;
+use image::{Rgba32FImage, RgbaImage};
 
 use super::{Backdrop, Loaded, Place, Scale, Tool};
 use crate::edit::{self, Filter, Output, Ratio, Slider};
@@ -19,7 +19,7 @@ pub enum Message {
     Close,
     Scanned(Vec<Photo>),
     CardScanned(Vec<Photo>),
-    Thumb(PathBuf, Thumb),
+    Thumbs(Vec<(PathBuf, Option<Thumb>)>),
     Go(Place),
     Scale(Scale),
     Query(String),
@@ -53,13 +53,13 @@ pub enum Message {
     Restore(Trashed),
     TrashMenu(Trashed),
     Purge(Trashed),
-    TrashRefresh,
+    Purged(Vec<PathBuf>),
     Rescan,
     AskEmptyTrash,
     EmptyTrash,
     Reveal(PathBuf),
     Rotate(Vec<PathBuf>, u8),
-    Rotated(usize, usize),
+    Rotated(Vec<PathBuf>, usize),
     Export(Vec<PathBuf>),
     ExportTo(Vec<PathBuf>, glide_sdk::chooser::Chosen),
     Exported(usize),
@@ -68,7 +68,8 @@ pub enum Message {
     UsePictures,
     RemoveFolder(PathBuf),
     FolderMenu(PathBuf),
-    Cards(Vec<(Card, usize)>),
+    MountsChanged,
+    Cards(u64, Vec<(Card, usize)>),
     CopyCard(Card),
     CardCopied(usize, usize),
     DismissCard(PathBuf),
@@ -77,7 +78,7 @@ pub enum Message {
     Tick,
     Viewer(ViewerEvent),
     Decoded(u64, Result<Box<Loaded>, Failure>),
-    Exposed(u64, Handle),
+    Exposed(Arc<Rgba32FImage>, f32, Handle),
     Editor(EditorEvent),
     EditSource(u64, Option<Source>),
     Rendered(u64, Box<Render>),
@@ -97,6 +98,7 @@ pub struct Render {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ViewerEvent {
+    Moved,
     Back,
     Step(isize),
     Jump(usize),

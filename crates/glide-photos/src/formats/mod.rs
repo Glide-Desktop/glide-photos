@@ -12,8 +12,8 @@ pub use decode::{
     Decoded, Failure, Frame, Note, Request, converters, decode, embedded_preview, external_available, tone_map,
 };
 pub use metadata::{
-    Camera, Carried, camera, exif, exif_from_bytes, orientation, oriented, parse_stamp, reoriented_jpeg,
-    turned_orientation,
+    Camera, Carried, camera, exif, exif_from_bytes, orientation, orientation_in, oriented, oriented_size, parse_stamp,
+    reoriented_jpeg, trim, turned_orientation,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

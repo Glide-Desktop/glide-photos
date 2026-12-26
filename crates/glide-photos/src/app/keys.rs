@@ -33,6 +33,7 @@ impl App {
             }
             return Task::none();
         }
+        let viewing = self.viewer.is_some() && self.editor.is_none();
         let message = match key.as_ref() {
             keyboard::Key::Named(Named::Escape) => {
                 if self.editor.as_ref().is_some_and(|editor| editor.saving.is_some()) {
@@ -55,33 +56,29 @@ impl App {
             keyboard::Key::Named(Named::Space) if self.viewer.is_some() => {
                 Some(Message::Viewer(ViewerEvent::TogglePlay))
             }
-            keyboard::Key::Named(Named::ArrowLeft) if self.viewer.is_some() && self.editor.is_none() => {
-                Some(Message::Viewer(ViewerEvent::Step(-1)))
-            }
-            keyboard::Key::Named(Named::ArrowRight) if self.viewer.is_some() && self.editor.is_none() => {
-                Some(Message::Viewer(ViewerEvent::Step(1)))
-            }
-            keyboard::Key::Named(Named::PageUp) if self.viewer.is_some() => {
+            keyboard::Key::Named(Named::ArrowLeft) if viewing => Some(Message::Viewer(ViewerEvent::Step(-1))),
+            keyboard::Key::Named(Named::ArrowRight) if viewing => Some(Message::Viewer(ViewerEvent::Step(1))),
+            keyboard::Key::Named(Named::PageUp) if viewing => {
                 self.viewer.as_ref().map(|viewer| Message::Viewer(ViewerEvent::Page(viewer.page.saturating_sub(1))))
             }
-            keyboard::Key::Named(Named::PageDown) if self.viewer.is_some() => {
+            keyboard::Key::Named(Named::PageDown) if viewing => {
                 self.viewer.as_ref().map(|viewer| Message::Viewer(ViewerEvent::Page(viewer.page + 1)))
             }
             keyboard::Key::Named(Named::Delete) if self.editor.is_none() => self.delete_targets().map(Message::Trash),
-            keyboard::Key::Named(Named::F5) if self.viewer.is_some() => Some(Message::Viewer(ViewerEvent::Slideshow)),
-            keyboard::Key::Character("i") if modifiers.control() && self.viewer.is_some() => {
+            keyboard::Key::Named(Named::F5) if viewing => Some(Message::Viewer(ViewerEvent::Slideshow)),
+            keyboard::Key::Character("i") if modifiers.control() && viewing => {
                 Some(Message::Viewer(ViewerEvent::ToggleInfo))
             }
-            keyboard::Key::Character("e") if self.viewer.is_some() && self.editor.is_none() && !modifiers.control() => {
+            keyboard::Key::Character("e") if viewing && !modifiers.control() => {
                 Some(Message::Viewer(ViewerEvent::Edit))
             }
             keyboard::Key::Character("z") if modifiers.control() && self.editor.is_some() => {
                 Some(Message::Editor(if modifiers.shift() { EditorEvent::Redo } else { EditorEvent::Undo }))
             }
             keyboard::Key::Character("a") if modifiers.control() && self.viewer.is_none() => Some(Message::SelectAll),
-            keyboard::Key::Character("+" | "=") if self.viewer.is_some() => Some(Message::Viewer(ViewerEvent::ZoomIn)),
-            keyboard::Key::Character("-") if self.viewer.is_some() => Some(Message::Viewer(ViewerEvent::ZoomOut)),
-            keyboard::Key::Character("0") if self.viewer.is_some() => Some(Message::Viewer(ViewerEvent::Fit)),
+            keyboard::Key::Character("+" | "=") if viewing => Some(Message::Viewer(ViewerEvent::ZoomIn)),
+            keyboard::Key::Character("-") if viewing => Some(Message::Viewer(ViewerEvent::ZoomOut)),
+            keyboard::Key::Character("0") if viewing => Some(Message::Viewer(ViewerEvent::Fit)),
             keyboard::Key::Character(".") if self.editor.is_none() => self.delete_targets().map(|paths| {
                 let on = !paths.iter().all(|path| self.prefs.is_favourite(path));
                 Message::Favourite(paths, on)

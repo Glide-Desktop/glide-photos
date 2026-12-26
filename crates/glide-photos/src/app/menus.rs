@@ -52,7 +52,7 @@ impl App {
                     Item::separator(),
                     Item::action(self.t(Key::InfoPanel), Message::Viewer(ViewerEvent::ToggleInfo))
                         .shortcut("Ctrl+I")
-                        .enabled(viewing)
+                        .enabled(viewing && !editing)
                         .checked(self.viewer.as_ref().is_some_and(|viewer| viewer.info)),
                     Item::action(self.t(Key::Fullscreen), Message::Viewer(ViewerEvent::Fullscreen))
                         .shortcut("F11")
@@ -67,7 +67,7 @@ impl App {
                         .enabled(viewing && !editing),
                     Item::action(self.t(Key::Slideshow), Message::Viewer(ViewerEvent::Slideshow))
                         .shortcut("F5")
-                        .enabled(viewing),
+                        .enabled(viewing && !editing),
                     Item::separator(),
                     Item::action(self.t(Key::RotateLeft), Message::Rotate(targets.clone().unwrap_or_default(), 3))
                         .shortcut("Ctrl+[")

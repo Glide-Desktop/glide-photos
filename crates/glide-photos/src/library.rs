@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
+
 use crate::formats::{self, Family, Format, Traits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -20,16 +22,29 @@ pub struct Photo {
     pub traits: Traits,
     pub bytes: u64,
     pub modified: u64,
+    pub nanos: u32,
     pub date: Date,
     pub minute: u32,
     pub screenshot: bool,
     pub dims: Option<(u32, u32)>,
+    pub from_card: bool,
+    pub haystack: String,
 }
 
 impl Photo {
     #[must_use]
     pub fn key(&self) -> (Date, u32) {
         (self.date, self.minute)
+    }
+
+    fn facts(&self) -> Facts {
+        let Date { year, month, day } = self.date;
+        (
+            (self.modified, self.nanos, self.bytes),
+            (year, month, day, self.minute),
+            self.dims.unwrap_or_default(),
+            (self.traits.frames, self.traits.pages),
+        )
     }
 
     #[must_use]
@@ -112,49 +127,120 @@ fn screenshot_name(name: &str) -> bool {
         .any(|mark| lower.starts_with(mark))
 }
 
-#[must_use]
-pub fn read_photo(path: &Path, offset: i64) -> Option<Photo> {
-    let format = formats::of(path)?;
-    let meta = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
-    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let name = path.file_name()?.to_string_lossy().into_owned();
+type Stamp = (u64, u32, u64);
+type Facts = (Stamp, (i32, u32, u32, u32), (u32, u32), (u32, u32));
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Index {
+    offset: i64,
+    photos: HashMap<PathBuf, Facts>,
+}
+
+fn facts(path: &Path, format: Format, stamp: Stamp, offset: i64) -> Facts {
     let exif = matches!(format.family, Family::Raster | Family::Raw).then(|| formats::exif(path)).flatten();
     let taken = exif.as_ref().and_then(|exif| formats::camera(exif).taken);
     let (date, minute) = taken.map_or_else(
-        || civil(modified as i64 + offset),
+        || civil(stamp.0 as i64 + offset),
         |(year, month, day, hour, minute)| (Date { year, month, day }, hour * 60 + minute),
     );
     let dims = match format.family {
         Family::Raster | Family::Hdr => image::image_dimensions(path).ok(),
         _ => None,
     };
+    let dims = formats::oriented_size(dims.unwrap_or_default(), exif.as_ref().map_or(1, formats::orientation_in));
+    let Traits { frames, pages } = formats::traits(path, format);
+    (stamp, (date.year, date.month, date.day, minute), dims, (frames, pages))
+}
+
+#[must_use]
+pub fn read_photo(path: &Path, offset: i64) -> Option<Photo> {
+    read_known(path, offset, &Index::default())
+}
+
+fn read_known(path: &Path, offset: i64, known: &Index) -> Option<Photo> {
+    let format = formats::of(path)?;
+    let meta = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let stamp = (modified.as_secs(), modified.subsec_nanos(), meta.len());
+    let (_, (year, month, day, minute), dims, (frames, pages)) = known
+        .photos
+        .get(path)
+        .copied()
+        .filter(|facts| facts.0 == stamp)
+        .unwrap_or_else(|| facts(path, format, stamp, offset));
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
     Some(Photo {
-        folder: path.parent().map(Path::to_path_buf).unwrap_or_default(),
-        traits: formats::traits(path, format),
+        haystack: haystack(&name, &folder, format),
+        folder,
+        traits: Traits { frames, pages },
         screenshot: screenshot_name(&name),
         path: path.to_path_buf(),
         name,
         format,
         bytes: meta.len(),
-        modified,
-        date,
+        modified: stamp.0,
+        nanos: stamp.1,
+        date: Date { year, month, day },
         minute,
-        dims,
+        dims: (dims != (0, 0)).then_some(dims),
+        from_card: false,
     })
+}
+
+fn haystack(name: &str, folder: &Path, format: Format) -> String {
+    format!("{name} {} {}", folder.to_string_lossy(), format.name).to_lowercase()
 }
 
 const MAX_DEPTH: usize = 8;
 
 #[must_use]
 pub fn scan(roots: &[PathBuf]) -> Vec<Photo> {
-    let offset = utc_offset();
+    scan_known(roots, &Index { offset: utc_offset(), photos: HashMap::new() })
+}
+
+fn scan_known(roots: &[PathBuf], known: &Index) -> Vec<Photo> {
     let mut seen = HashSet::new();
     let mut photos = Vec::new();
     for root in roots {
-        walk(root, 0, offset, &mut seen, &mut photos);
+        walk(root, 0, known, &mut seen, &mut photos);
     }
     sort(&mut photos);
     photos
+}
+
+#[must_use]
+pub fn index_path() -> Option<PathBuf> {
+    Some(glide_config::cache_home()?.join("glide/photos-index.toml"))
+}
+
+#[must_use]
+pub fn scan_indexed(roots: &[PathBuf], file: &Path) -> Vec<Photo> {
+    let offset = utc_offset();
+    let known = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| toml::from_str::<Index>(&text).ok())
+        .filter(|index| index.offset == offset)
+        .unwrap_or_else(|| Index { offset, photos: HashMap::new() });
+    let photos = scan_known(roots, &known);
+    let named = photos.iter().filter(|photo| photo.path.to_str().is_some());
+    let index = Index { offset, photos: named.map(|photo| (photo.path.clone(), photo.facts())).collect() };
+    if index != known
+        && let Err(error) = write_index(file, &index)
+    {
+        tracing::warn!("photos: could not save the library index: {error}");
+    }
+    photos
+}
+
+fn write_index(file: &Path, index: &Index) -> std::io::Result<()> {
+    let text = toml::to_string(index).map_err(std::io::Error::other)?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let partial = file.with_extension(format!("{}-{:?}.part", std::process::id(), std::thread::current().id()));
+    std::fs::write(&partial, text)?;
+    std::fs::rename(&partial, file)
 }
 
 #[must_use]
@@ -166,7 +252,7 @@ pub fn sort(photos: &mut [Photo]) {
     photos.sort_by(|a, b| b.key().cmp(&a.key()).then_with(|| a.name.cmp(&b.name)));
 }
 
-fn walk(dir: &Path, depth: usize, offset: i64, seen: &mut HashSet<PathBuf>, out: &mut Vec<Photo>) {
+fn walk(dir: &Path, depth: usize, known: &Index, seen: &mut HashSet<PathBuf>, out: &mut Vec<Photo>) {
     let Ok(canonical) = dir.canonicalize() else {
         return;
     };
@@ -185,8 +271,8 @@ fn walk(dir: &Path, depth: usize, offset: i64, seen: &mut HashSet<PathBuf>, out:
             continue;
         };
         if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
-            walk(&path, depth + 1, offset, seen, out);
-        } else if let Some(photo) = read_photo(&path, offset) {
+            walk(&path, depth + 1, known, seen, out);
+        } else if let Some(photo) = read_known(&path, known.offset, known) {
             out.push(photo);
         }
     }
@@ -304,16 +390,11 @@ pub fn search(
         .copied()
         .filter(|&index| {
             let photo = &photos[index];
-            let mut hay = photo.name.to_lowercase();
-            hay.push(' ');
-            hay.push_str(&photo.folder.to_string_lossy().to_lowercase());
-            hay.push(' ');
-            hay.push_str(&photo.format.name.to_lowercase());
-            if let Some(caption) = captions(&photo.path) {
-                hay.push(' ');
-                hay.push_str(&caption.to_lowercase());
-            }
-            words.iter().all(|word| hay.contains(word.as_str()))
+            let caption = captions(&photo.path).map(|caption| caption.to_lowercase());
+            words.iter().all(|word| {
+                photo.haystack.contains(word.as_str())
+                    || caption.as_ref().is_some_and(|caption| caption.contains(word.as_str()))
+            })
         })
         .collect()
 }
@@ -381,19 +462,44 @@ mod tests {
     use super::*;
 
     fn photo(name: &str, date: Date, minute: u32) -> Photo {
+        let format = formats::of(Path::new(name)).unwrap();
         Photo {
             path: PathBuf::from(format!("/p/{name}")),
             name: name.into(),
             folder: PathBuf::from("/p"),
-            format: formats::of(Path::new(name)).unwrap(),
+            haystack: haystack(name, Path::new("/p"), format),
+            format,
             traits: Traits { frames: 1, pages: 1 },
             bytes: 1,
             modified: 0,
+            nanos: 0,
             date,
             minute,
             screenshot: screenshot_name(name),
             dims: Some((4000, 3000)),
+            from_card: false,
         }
+    }
+
+    #[test]
+    fn a_rescan_opens_only_the_photos_that_changed() {
+        let dir = std::env::temp_dir().join(format!("glide-photos-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pictures = dir.join("Зображення");
+        std::fs::create_dir_all(&pictures).unwrap();
+        let (file, path) = (dir.join("cache/index.toml"), pictures.join("a.png"));
+        image::RgbImage::new(64, 48).save(&path).unwrap();
+        let roots = [pictures];
+        let first = scan_indexed(&roots, &file);
+        assert_eq!(first[0].dims, Some((64, 48)));
+        let meta = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, vec![0; meta.len() as usize]).unwrap();
+        let written = std::fs::File::options().write(true).open(&path).unwrap();
+        written.set_modified(meta.modified().unwrap()).unwrap();
+        assert_eq!(scan_indexed(&roots, &file), first, "an unchanged stamp is not read again");
+        written.set_modified(meta.modified().unwrap() + std::time::Duration::from_nanos(1)).unwrap();
+        assert_eq!(scan_indexed(&roots, &file)[0].dims, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

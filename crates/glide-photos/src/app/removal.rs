@@ -22,10 +22,10 @@ impl App {
             .map(|viewer| (viewer.list.iter().map(|&i| self.photos[i].path.clone()).collect(), viewer.at));
         let removed: HashSet<&PathBuf> = gone.iter().collect();
         self.photos.retain(|photo| !removed.contains(&photo.path));
+        self.revision += 1;
         for path in gone {
-            self.prefs.forget(path);
             self.selected.remove(path);
-            self.thumbs.remove(path);
+            self.drop_thumb(path);
         }
         let Some((paths, at)) = listed else {
             return;
@@ -65,7 +65,7 @@ impl App {
             shell.toast_with(text, self.t(Key::Undo), Message::UndoTrash(done));
             self.selecting = false;
             let load = if self.viewer.is_some() { self.load_current() } else { Task::none() };
-            return Task::batch([load, Self::refresh_trash(), self.save_prefs()]);
+            return Task::batch([load, Self::refresh_trash()]);
         }
         Task::none()
     }
@@ -98,16 +98,24 @@ impl App {
         )
     }
 
-    pub(super) fn empty_trash(&mut self) -> Task<Message> {
-        let items = std::mem::take(&mut self.trash);
+    pub(super) fn purge(items: Vec<Trashed>) -> Task<Message> {
         later(
             move || {
-                for item in &items {
-                    let _ = trash::purge(item);
-                }
+                let done = items.into_iter().filter(|item| trash::purge(item).is_ok());
+                let mut gone: Vec<PathBuf> = done.map(|item| item.original).collect();
+                let left = trash::list();
+                gone.retain(|path| !path.exists() && left.iter().all(|item| &item.original != path));
+                gone
             },
-            |()| Message::Ignore,
+            Message::Purged,
         )
-        .chain(Self::refresh_trash())
+    }
+
+    pub(super) fn purged(&mut self, gone: &[PathBuf]) -> Task<Message> {
+        for path in gone {
+            self.prefs.forget(path);
+        }
+        let save = if gone.is_empty() { Task::none() } else { self.save_prefs() };
+        Task::batch([save, Self::refresh_trash()])
     }
 }

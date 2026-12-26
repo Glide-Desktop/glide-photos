@@ -1,9 +1,11 @@
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, Rgba32FImage, RgbaImage};
 
-use super::{Family, Format, orientation, oriented, tiff_pages};
+use super::{Family, Format, orientation, oriented, oriented_size, tiff_pages};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Note {
@@ -41,13 +43,18 @@ pub struct Request<'a> {
     pub max_side: Option<u32>,
     pub page: u32,
     pub animate: bool,
+    pub density: Option<f32>,
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 const FRAME_SIDE: u32 = 1600;
 const ANIMATION_BYTES: usize = 512 << 20;
 const EXTERNAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn run_converter(program: &str, args: &[&std::ffi::OsStr]) -> bool {
+fn run_converter(program: &str, args: &[&std::ffi::OsStr], stop: &dyn Fn() -> bool) -> bool {
+    if stop() {
+        return false;
+    }
     let Ok(mut child) = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -61,7 +68,7 @@ fn run_converter(program: &str, args: &[&std::ffi::OsStr]) -> bool {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if started.elapsed() < EXTERNAL_TIMEOUT => {
+            Ok(None) if started.elapsed() < EXTERNAL_TIMEOUT && !stop() => {
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
             _ => {
@@ -83,26 +90,26 @@ pub fn converters(name: &str) -> &'static [&'static str] {
     }
 }
 
-fn external(path: &Path, name: &str, page: u32) -> Option<DynamicImage> {
-    let dir = std::env::temp_dir().join(format!("glide-photos-{}", std::process::id()));
+fn external(path: &Path, name: &str, page: u32, stop: &dyn Fn() -> bool) -> Option<DynamicImage> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("glide-photos-{}-{call}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let output = dir.join(format!("{stamp}.png"));
+    let output = dir.join("out.png");
     let mut source = path.as_os_str().to_os_string();
     let decoded = converters(name).iter().any(|&program| {
         let converted = match program {
             "magick" => {
                 source.push(format!("[{page}]"));
                 let density = std::ffi::OsStr::new("-density");
-                run_converter(program, &[density, std::ffi::OsStr::new("150"), &source, output.as_os_str()])
+                run_converter(program, &[density, std::ffi::OsStr::new("150"), &source, output.as_os_str()], stop)
             }
-            _ => run_converter(program, &[path.as_os_str(), output.as_os_str()]),
+            _ => run_converter(program, &[path.as_os_str(), output.as_os_str()], stop),
         };
         converted && output.is_file()
     });
     let image = decoded.then(|| image::open(&output).ok()).flatten();
-    let _ = std::fs::remove_file(&output);
-    let _ = std::fs::remove_dir(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
     image
 }
 
@@ -113,8 +120,11 @@ pub fn external_available(name: &str) -> bool {
 
 pub fn decode(request: &Request<'_>) -> Result<Decoded, Failure> {
     match request.format.family {
-        Family::Unsupported => match external(request.path, request.format.name, request.page) {
-            Some(image) => Ok(finish(image, request, Some(Note::Converted), 1)),
+        Family::Unsupported => match external(request.path, request.format.name, request.page, request.stop) {
+            Some(image) => {
+                let turn = if request.format.name == "MPO" { orientation(request.path) } else { UPRIGHT };
+                Ok(finish(image, request, Some(Note::Converted), 1, turn))
+            }
             None => Err(Failure::Unsupported(request.format.name)),
         },
         Family::Vector => vector(request),
@@ -135,9 +145,11 @@ fn fit(image: DynamicImage, max_side: Option<u32>) -> DynamicImage {
     }
 }
 
-fn finish(image: DynamicImage, request: &Request<'_>, note: Option<Note>, pages: u32) -> Decoded {
-    let size = (image.width(), image.height());
-    let image = oriented(fit(image, request.max_side), orientation(request.path)).into_rgba8();
+const UPRIGHT: u32 = 1;
+
+fn finish(image: DynamicImage, request: &Request<'_>, note: Option<Note>, pages: u32, orientation: u32) -> Decoded {
+    let size = oriented_size((image.width(), image.height()), orientation);
+    let image = oriented(fit(image, request.max_side), orientation).into_rgba8();
     Decoded { image, frames: Vec::new(), pages, hdr: None, note, size }
 }
 
@@ -155,7 +167,7 @@ fn raster(request: &Request<'_>) -> Result<Decoded, Failure> {
     match reader.decode() {
         Ok(image) => {
             let pages = if request.format.name == "TIFF" { tiff_pages(request.path) } else { 1 };
-            Ok(finish(image, request, None, pages))
+            Ok(finish(image, request, None, pages, orientation(request.path)))
         }
         Err(error) => Err(unreadable(error)),
     }
@@ -168,7 +180,7 @@ fn shrunk(frames: image::Frames<'_>, mut side: u32, limit: usize) -> Option<Vec<
     for frame in frames {
         let frame = frame.ok()?;
         let (numer, denom) = frame.delay().numer_denom_ms();
-        let delay_ms = numer.checked_div(denom).map_or(100, |delay| delay.max(20));
+        let delay_ms = numer.checked_div(denom).filter(|&delay| delay > 10).map_or(100, |delay| delay.max(20));
         let image = fit(DynamicImage::ImageRgba8(frame.into_buffer()), Some(side)).into_rgba8();
         bytes += image.len();
         kept.push(Frame { image, delay_ms });
@@ -233,7 +245,7 @@ fn tiff_page(request: &Request<'_>) -> Result<Decoded, Failure> {
         _ => None,
     }
     .ok_or_else(|| Failure::Unreadable("page colour type".into()))?;
-    Ok(finish(image, request, None, tiff_pages(request.path)))
+    Ok(finish(image, request, None, tiff_pages(request.path), orientation(request.path)))
 }
 
 fn hdr(request: &Request<'_>) -> Result<Decoded, Failure> {
@@ -259,14 +271,33 @@ pub fn tone_map(image: &Rgba32FImage, exposure: f32) -> RgbaImage {
     })
 }
 
+pub(super) fn fonts() -> Arc<resvg::usvg::fontdb::Database> {
+    use resvg::usvg::fontdb::{Database, Family, Query};
+    static FONTS: OnceLock<Arc<Database>> = OnceLock::new();
+    let load = || {
+        let mut fonts = Database::new();
+        fonts.load_system_fonts();
+        let fallback = Query { families: &[Family::Serif], ..Query::default() };
+        let missing = fonts.query(&fallback).is_none();
+        let any = fonts.faces().find_map(|face| face.families.first()).map(|(name, _)| name.clone());
+        if let (true, Some(name)) = (missing, any) {
+            fonts.set_serif_family(name);
+        }
+        Arc::new(fonts)
+    };
+    FONTS.get_or_init(load).clone()
+}
+
 fn vector(request: &Request<'_>) -> Result<Decoded, Failure> {
     let bytes = std::fs::read(request.path).map_err(unreadable)?;
-    let options = resvg::usvg::Options::default();
-    let tree =
-        resvg::usvg::Tree::from_data(&bytes, &options, &resvg::usvg::Resolvers::default()).map_err(unreadable)?;
+    let mut options = resvg::usvg::Options::default();
+    if bytes.starts_with(&[0x1F, 0x8B]) || bytes.windows(4).any(|word| word == b"text") {
+        options.fontdb = fonts();
+    }
+    let tree = resvg::usvg::Tree::from_data(&bytes, &options).map_err(unreadable)?;
     let size = tree.size();
     let target = request.max_side.unwrap_or(2048) as f32;
-    let scale = (target / size.width().max(size.height())).max(0.01);
+    let scale = (target / size.width().max(size.height())).min(request.density.unwrap_or(f32::MAX)).max(0.01);
     let width = (size.width() * scale).ceil().max(1.0) as u32;
     let height = (size.height() * scale).ceil().max(1.0) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(|| unreadable("empty canvas"))?;
@@ -298,10 +329,10 @@ fn unpremultiply(data: &mut [u8]) {
 fn raw(request: &Request<'_>) -> Result<Decoded, Failure> {
     let bytes = std::fs::read(request.path).map_err(unreadable)?;
     if let Some(image) = embedded_preview(&bytes) {
-        return Ok(finish(image, request, Some(Note::EmbeddedPreview), 1));
+        return Ok(finish(image, request, Some(Note::EmbeddedPreview), 1, orientation(request.path)));
     }
-    external(request.path, "RAW", 0)
-        .map(|image| finish(image, request, Some(Note::Converted), 1))
+    external(request.path, "RAW", 0, request.stop)
+        .map(|image| finish(image, request, Some(Note::Converted), 1, UPRIGHT))
         .ok_or(Failure::Unsupported("RAW"))
 }
 
@@ -329,6 +360,27 @@ pub fn embedded_preview(bytes: &[u8]) -> Option<DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_without_a_real_delay_plays_at_the_usual_pace() {
+        let paced = |delay: u32| {
+            let delay = image::Delay::from_numer_denom_ms(delay, 1);
+            let frame = image::Frame::from_parts(RgbaImage::new(1, 1), 0, 0, delay);
+            let frames = image::Frames::new(Box::new(std::iter::once(Ok(frame))));
+            shrunk(frames, 1600, 1 << 20).unwrap()[0].delay_ms
+        };
+        assert_eq!([paced(0), paced(10), paced(15), paced(40)], [100, 100, 20, 40]);
+    }
+
+    #[test]
+    fn a_converter_ends_as_soon_as_nobody_waits_for_it() {
+        let asked = std::cell::Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) >= 2;
+        let started = std::time::Instant::now();
+        assert!(!run_converter("sleep", &[std::ffi::OsStr::new("15")], &stop));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(run_converter("true", &[], &|| false));
+    }
 
     #[test]
     fn a_long_animation_shrinks_to_fit_its_memory_limit() {

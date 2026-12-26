@@ -2,7 +2,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::formats::{self, Format, Request};
+use crate::formats::{self, Failure, Family, Format, Request};
 
 pub const SIDE: u32 = 320;
 
@@ -41,7 +41,11 @@ pub fn make_in(dir: &Path, input: &Path, format: Format) -> Thumb {
     let Some(modified) = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()) else {
         return Thumb::Failed;
     };
-    let output = dir.join(cache_name(input, modified.as_nanos(), meta.len()));
+    let name = cache_name(input, modified.as_nanos(), meta.len());
+    let output = dir.join(match format.family {
+        Family::Raw | Family::Unsupported => format!("converted-{name}"),
+        _ => name,
+    });
     if output.is_file() {
         return Thumb::Ready(output);
     }
@@ -49,10 +53,16 @@ pub fn make_in(dir: &Path, input: &Path, format: Format) -> Thumb {
     if failed.exists() || std::fs::create_dir_all(dir).is_err() {
         return Thumb::Failed;
     }
-    let request = Request { path: input, format, max_side: Some(SIDE), page: 0, animate: false };
-    let Ok(decoded) = formats::decode(&request) else {
-        let _ = std::fs::write(&failed, b"");
-        return Thumb::Failed;
+    let request =
+        Request { path: input, format, max_side: Some(SIDE), page: 0, animate: false, density: None, stop: &|| false };
+    let decoded = match formats::decode(&request) {
+        Ok(decoded) => decoded,
+        Err(failure) => {
+            if !matches!(failure, Failure::Unsupported(name) if !formats::external_available(name)) {
+                let _ = std::fs::write(&failed, b"");
+            }
+            return Thumb::Failed;
+        }
     };
     let partial = output.with_extension(format!("{}.part.png", std::process::id()));
     if decoded.image.save_with_format(&partial, image::ImageFormat::Png).is_ok()
@@ -80,9 +90,18 @@ mod tests {
         let Thumb::Ready(first) = make_in(&cache, &input, format) else { panic!("no thumbnail") };
         assert_eq!(image::image_dimensions(&first).unwrap(), (SIDE, SIDE / 2));
         assert_eq!(make_in(&cache, &input, format), Thumb::Ready(first));
+        let failed_marks = || {
+            let files = std::fs::read_dir(&cache).unwrap().flatten();
+            files.filter(|file| file.path().extension().is_some_and(|ext| ext == "fail")).count()
+        };
+        let comic = dir.join("comic.cbz");
+        std::fs::write(&comic, b"no converter opens this").unwrap();
+        assert_eq!(make_in(&cache, &comic, formats::of(&comic).unwrap()), Thumb::Failed);
+        assert_eq!(failed_marks(), 0, "a missing converter may be installed later");
         let broken = dir.join("broken.jpg");
         std::fs::write(&broken, b"not a jpeg").unwrap();
         assert_eq!(make_in(&cache, &broken, formats::of(&broken).unwrap()), Thumb::Failed);
+        assert_eq!(failed_marks(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

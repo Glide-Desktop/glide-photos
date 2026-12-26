@@ -31,6 +31,7 @@ pub struct SaveForm {
     pub output: Output,
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent pieces of editor state, each driven by its own message
 pub struct Editor {
     pub photo: usize,
     pub source: Option<Arc<RgbaImage>>,
@@ -44,6 +45,8 @@ pub struct Editor {
     pub histogram: [[u32; edit::BINS]; 3],
     pub compare: bool,
     pub generation: u64,
+    pub rendering: bool,
+    pub outdated: bool,
     pub swatches: Vec<(Filter, Handle)>,
     pub saving: Option<SaveForm>,
     pub busy: bool,
@@ -116,6 +119,8 @@ impl App {
             histogram: [[0; edit::BINS]; 3],
             compare: false,
             generation,
+            rendering: false,
+            outdated: false,
             swatches: Vec::new(),
             saving: None,
             busy: true,
@@ -130,6 +135,8 @@ impl App {
                     max_side: Some(EDIT_SIDE),
                     page,
                     animate: false,
+                    density: None,
+                    stop: &|| false,
                 };
                 let decoded = formats::decode(&request).ok()?;
                 let source = Arc::new(decoded.image);
@@ -154,9 +161,12 @@ impl App {
         let Some(source) = editor.source.clone() else {
             return Task::none();
         };
-        self.generation += 1;
-        editor.generation = self.generation;
-        let generation = self.generation;
+        editor.outdated = editor.rendering;
+        if editor.rendering {
+            return Task::none();
+        }
+        editor.rendering = true;
+        let generation = editor.generation;
         let edit = editor.edit;
         let cropping = editor.tool == Tool::Crop;
         later(
@@ -194,7 +204,7 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn rendered(&mut self, generation: u64, render: Box<Render>) {
+    pub(super) fn rendered(&mut self, generation: u64, render: Box<Render>) -> Task<Message> {
         if let Some(editor) = self.editor.as_mut().filter(|editor| editor.generation == generation) {
             let Render { preview, framed, bins } = *render;
             editor.preview = Some(preview);
@@ -202,7 +212,12 @@ impl App {
                 editor.geometry = framed;
             }
             editor.histogram = bins;
+            editor.rendering = false;
+            if editor.outdated {
+                return self.render();
+            }
         }
+        Task::none()
     }
 
     pub(super) fn saved(
@@ -213,26 +228,33 @@ impl App {
         }
         match result {
             Ok(path) => {
+                let source = self.editor.as_ref().map(|editor| self.photos[editor.photo].clone());
                 self.leave_editor();
                 let key = if replaced { Key::Saved } else { Key::SavedCopy };
                 shell.toast_with(self.t(key), self.t(Key::Show), Message::Reveal(path.clone()));
-                self.thumbs.remove(&path);
+                self.drop_thumb(&path);
+                let mut save = Task::none();
+                if !replaced && let Some(source) = &source {
+                    self.prefs.join_albums_of(&source.path, &path);
+                    save = self.save_prefs();
+                }
                 let offset = library::utc_offset();
-                if let Some(photo) = library::read_photo(&path, offset) {
+                if let Some(mut photo) = library::read_photo(&path, offset) {
+                    photo.from_card = source.is_some_and(|source| source.from_card);
                     if let Some(existing) = self.photos.iter_mut().find(|known| known.path == path) {
                         *existing = photo;
+                        self.revision += 1;
                     } else {
-                        self.photos.push(photo);
-                        library::sort(&mut self.photos);
+                        self.replace_photos(self.photos.iter().cloned().chain([photo]).collect());
                         if let Some(position) = self.photos.iter().position(|known| known.path == path)
                             && let Some(viewer) = self.viewer.as_mut()
                         {
-                            viewer.list = (0..self.photos.len()).collect();
-                            viewer.at = position;
+                            viewer.at += 1;
+                            viewer.list.insert(viewer.at, position);
                         }
                     }
                 }
-                return Task::batch([self.want_thumbs([path]), self.load_current()]);
+                return Task::batch([save, self.load_current()]);
             }
             Err(error) => shell.toast(self.t(Key::SaveFailed).replace("{e}", &error)),
         }
@@ -287,7 +309,6 @@ impl App {
             }
             EditorEvent::Crop(rect) => {
                 editor.edit.crop = edit::Crop { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
-                editor.commit();
                 return Task::none();
             }
             EditorEvent::ResetCrop => {
@@ -387,7 +408,15 @@ impl App {
         let replace = form.replace;
         later(
             move || {
-                let request = Request { path: &photo.path, format: photo.format, max_side: None, page, animate: false };
+                let request = Request {
+                    path: &photo.path,
+                    format: photo.format,
+                    max_side: None,
+                    page,
+                    animate: false,
+                    density: None,
+                    stop: &|| false,
+                };
                 let decoded = formats::decode(&request).map_err(|failure| format!("{failure:?}"))?;
                 let result = edit::apply(&decoded.image, &edit);
                 let (target, output) = if replace {

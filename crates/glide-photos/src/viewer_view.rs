@@ -30,7 +30,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
         anim::slide_in_end(viewer.info, Row::new().push(ui::vertical_separator(&paint)).push(info(app, viewer)));
     let middle = Row::new().push(container(stage(app, viewer, chrome)).width(Fill).height(Fill)).push(panel);
     let body = column![anim::collapse(chrome, header(app, viewer)), middle.height(Fill)];
-    ui::pane(if viewer.slideshow { ui::STAGE } else { paint.view_bg() }, app.window.corner(), body).into()
+    let page = ui::pane(if viewer.slideshow { ui::STAGE } else { paint.view_bg() }, app.window.corner(), body);
+    let mut area = mouse_area(page);
+    if !chrome && !viewer.slideshow {
+        area = area.on_move(|_| event(ViewerEvent::Moved));
+    }
+    area.into()
 }
 
 fn slide<'a>(shown: bool, shift: Vector, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -273,8 +278,7 @@ fn stage<'a>(app: &'a App, viewer: &'a Viewer, chrome: bool) -> Element<'a, Mess
 }
 
 fn filmstrip<'a>(app: &'a App, viewer: &'a Viewer) -> Element<'a, Message> {
-    let start = viewer.at.saturating_sub(12);
-    let thumbs = viewer.list.iter().enumerate().skip(start).take(25).map(|(at, &index)| {
+    let thumbs = viewer.film().map(|(at, index)| {
         ui::film_thumb(app.thumb(&app.photos[index].path), at == viewer.at, event(ViewerEvent::Jump(at)))
     });
     container(Row::with_children(thumbs).spacing(4).align_y(Alignment::Center))
@@ -309,10 +313,10 @@ fn info<'a>(app: &'a App, viewer: &'a Viewer) -> Element<'a, Message> {
         .map_or(folder.clone(), |home| folder.replacen(&home.to_string_lossy().into_owned(), "~", 1));
     panel = panel.fact(app.t(Key::FolderLabel), folder);
     if let Some(camera) = viewer.loaded.as_ref().map(|loaded| &loaded.camera) {
-        let cells: Vec<String> = [&camera.aperture, &camera.exposure, &camera.iso, &camera.focal]
-            .into_iter()
-            .filter_map(Clone::clone)
-            .collect();
+        let exposure = camera.exposure.map(|seconds| i18n::exposure(app.lang, seconds));
+        let focal = camera.focal.map(|length| format!("{length} {}", app.t(Key::Millimetres)));
+        let cells: Vec<String> =
+            [camera.aperture.clone(), exposure, camera.iso.clone(), focal].into_iter().flatten().collect();
         if !cells.is_empty() || camera.model.is_some() {
             let mut block = Column::new().spacing(SP2);
             if !cells.is_empty() {

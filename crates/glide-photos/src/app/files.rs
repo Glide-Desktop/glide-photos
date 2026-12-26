@@ -20,9 +20,18 @@ pub fn writable(photo: &Photo) -> bool {
 }
 
 impl App {
-    pub fn rescan(&self) -> Task<Message> {
-        let roots = self.prefs.roots();
-        Task::batch([later(move || library::scan(&roots), Message::Scanned), Self::refresh_trash(), Self::poll_cards()])
+    #[must_use]
+    pub fn roots(&self) -> &[PathBuf] {
+        if self.prefs.folders.is_empty() { &self.pictures } else { &self.prefs.folders }
+    }
+
+    pub fn rescan(&mut self) -> Task<Message> {
+        let roots = self.roots().to_vec();
+        let scan = move || match library::index_path() {
+            Some(index) => library::scan_indexed(&roots, &index),
+            None => library::scan(&roots),
+        };
+        Task::batch([later(scan, Message::Scanned), Self::refresh_trash(), self.poll_cards()])
     }
 
     pub(super) fn replace_photos(&mut self, mut photos: Vec<Photo>) {
@@ -42,6 +51,7 @@ impl App {
         }
         library::sort(&mut photos);
         self.photos = photos;
+        self.revision += 1;
         let index = library::index_by_path(&self.photos);
         if let Some((paths, at)) = viewing {
             let current = paths.get(at).cloned();
@@ -66,13 +76,15 @@ impl App {
         }
     }
 
-    pub(super) fn scanned(&mut self, photos: Vec<Photo>) -> Task<Message> {
+    pub(super) fn scanned(&mut self, mut photos: Vec<Photo>) {
+        let found: HashSet<&PathBuf> = photos.iter().map(|photo| &photo.path).collect();
+        let on_card = |photo: &&Photo| photo.from_card && !found.contains(&photo.path);
+        let on_card: Vec<Photo> = self.photos.iter().filter(on_card).cloned().collect();
+        photos.extend(on_card);
         self.replace_photos(photos);
         self.scanned = true;
         self.now = unix_now();
         self.today = library::today();
-        let paths: Vec<PathBuf> = self.photos.iter().map(|photo| photo.path.clone()).collect();
-        self.want_thumbs(paths)
     }
 
     pub(super) fn rotate(&self, paths: &[PathBuf], turns: u8, shell: &mut Shell<Message>) -> Task<Message> {
@@ -85,13 +97,8 @@ impl App {
         let asked = paths.len();
         later(
             move || {
-                let mut done = 0;
-                for path in &writable {
-                    if edit::turn_file(path, turns).is_ok() {
-                        done += 1;
-                    }
-                }
-                done
+                let turned = |path: &PathBuf| edit::turn_file(path, turns).is_ok();
+                writable.into_iter().filter(turned).collect()
             },
             move |done| Message::Rotated(done, asked),
         )
@@ -144,7 +151,7 @@ impl App {
 
     pub(super) fn folders_chosen(&mut self, folders: Vec<PathBuf>) -> Task<Message> {
         if self.prefs.folders.is_empty() {
-            self.prefs.folders = self.prefs.roots();
+            self.prefs.folders = self.roots().to_vec();
         }
         for folder in folders {
             if !self.prefs.folders.contains(&folder) {
@@ -167,7 +174,7 @@ impl App {
     pub(super) fn remove_folder(&mut self, folder: PathBuf, shell: &mut Shell<Message>) -> Task<Message> {
         shell.close_menu();
         if self.prefs.folders.is_empty() {
-            self.prefs.folders = self.prefs.roots();
+            self.prefs.folders = self.roots().to_vec();
         }
         self.prefs.folders.retain(|known| known != &folder);
         if self.place == Place::Folder(folder) {
@@ -195,13 +202,8 @@ impl App {
             return Task::none();
         };
         self.photos.push(photo);
-        let index = self.photos.len() - 1;
-        let task = self.open(index);
-        if let Some(viewer) = self.viewer.as_mut() {
-            viewer.list = vec![index];
-            viewer.at = 0;
-        }
-        task
+        self.revision += 1;
+        self.open_list(vec![self.photos.len() - 1], 0)
     }
 }
 

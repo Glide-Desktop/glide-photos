@@ -51,6 +51,7 @@ image = { version = "0.25", default-features = false, features = [
     "exr",
     "dds",
 ] }
-resvg = { version = "0.51", default-features = false }
+libc = "0.2"
+resvg = "0.45"
 kamadak-exif = "0.6"
 tiff = "0.11"
